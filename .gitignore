@@ -19,3 +19,4 @@ build-info.json
 secrets/
 config/accounts.local.json
 .claude/worktrees/
+graphify-out/
