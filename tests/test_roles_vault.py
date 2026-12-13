@@ -1,4 +1,6 @@
 import json
+import os
+import time
 
 import pytest
 
@@ -88,6 +90,47 @@ def test_unreachable_vault_keeps_last_known_accounts(tmp_path, monkeypatch):
     app, path = make_app(tmp_path, monkeypatch, FakeVault(fail_read=True))
     assert len(json.loads(path.read_text())) == 3
     assert login(app, "camiel@example.test").get("/api/session").get_json()["authenticated"] is True
+
+
+@pytest.mark.parametrize("age, status", [(86399, 200), (86400, 401)])
+def test_vault_outage_cannot_authorize_expired_accounts(tmp_path, monkeypatch, age, status):
+    """Regression: a vault outage previously kept old permissions active indefinitely."""
+    app, path = make_app(tmp_path, monkeypatch, FakeVault(fail_read=True))
+    now = int(time.time())
+    os.utime(path, (now - age, now - age))
+    monkeypatch.setattr(auth_module.time, "time", lambda: now)
+    assert login(app, "camiel@example.test").get("/api/accounts").status_code == status
+
+
+def test_vault_refresh_applies_account_removal_to_existing_session(tmp_path, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock[0])
+    vault = FakeVault({"CONTROLDECK_ACCOUNTS": json.dumps(ACCOUNTS)})
+    app, _ = make_app(tmp_path, monkeypatch, vault)
+    client = login(app, "camiel@example.test")
+    vault.values["CONTROLDECK_ACCOUNTS"] = "[]"
+    clock[0] += 299
+    assert client.get("/api/accounts").status_code == 200
+    clock[0] += 1
+    assert client.get("/api/accounts").status_code == 401
+
+
+def test_vault_recovery_restores_access_after_cache_expiration(tmp_path, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock[0])
+    vault = FakeVault({"CONTROLDECK_ACCOUNTS": json.dumps(ACCOUNTS)}, fail_read=True)
+    app, path = make_app(tmp_path, monkeypatch, vault)
+    os.utime(path, (1, 1))
+    assert login(app, "camiel@example.test").get("/api/accounts").status_code == 401
+    vault.fail_read = False
+    clock[0] += 300
+    assert login(app, "camiel@example.test").get("/api/accounts").status_code == 200
+
+
+def test_standalone_accounts_do_not_expire(tmp_path, monkeypatch):
+    app, path = make_app(tmp_path, monkeypatch)
+    os.utime(path, (1, 1))
+    assert login(app, "camiel@example.test").get("/api/accounts").status_code == 200
 
 
 def test_invalid_vault_accounts_keep_last_known_accounts(tmp_path, monkeypatch):
