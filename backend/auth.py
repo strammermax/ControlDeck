@@ -27,6 +27,8 @@ ACCESS_LOGOUT_URL = "/cdn-cgi/access/logout"
 ROLES = ("admin", "editor", "user")
 # Editors manage modules, providers and connections; only admins manage accounts.
 MANAGER_ROLES = ("admin", "editor")
+ACCOUNT_REFRESH_INTERVAL = 5 * 60
+ACCOUNT_CACHE_MAX_AGE = 24 * 60 * 60
 
 
 def is_manager(account):
@@ -101,9 +103,12 @@ def validate_accounts(data):
     return result
 
 
-def load_accounts(path):
+def load_accounts(path, max_age=None):
     try:
         with Path(path).open("rb") as source:
+            if max_age is not None:
+                age = time.time() - os.fstat(source.fileno()).st_mtime
+                require(0 <= age < max_age, "Account cache expired")
             raw = source.read(64 * 1024 + 1)
         require(len(raw) <= 64 * 1024, "Accounts file too large")
         return validate_accounts(json.loads(raw.decode("utf-8-sig")))
@@ -204,18 +209,19 @@ def establish_access_identity(db_path, identity):
 LOGIN_TYPES = ("both", "cloudflare", "google")
 
 
-def sync_from_vault(app, vault, accounts_path):
+def sync_from_vault(app, vault, accounts_path, *, load_settings=True):
     """The vault is leading: CONTROLDECK_* settings become the environment and
     CONTROLDECK_ACCOUNTS replaces the local account file. When the vault is
-    unreachable the last known account file keeps ControlDeck usable."""
+    unreachable the local account file can be used until it expires."""
     try:
         values = vault.read()
     except VaultError as error:
         app.logger.warning("Keyvault niet gelezen (%s); laatst bekende instellingen blijven actief", error)
         return False
-    for name, value in values.items():
-        if name.startswith("CONTROLDECK_") and name not in ("CONTROLDECK_ACCOUNTS", "CONTROLDECK_INFISICAL_PATH"):
-            os.environ[name] = value
+    if load_settings:
+        for name, value in values.items():
+            if name.startswith("CONTROLDECK_") and name not in ("CONTROLDECK_ACCOUNTS", "CONTROLDECK_INFISICAL_PATH"):
+                os.environ[name] = value
     raw_accounts = values.get("CONTROLDECK_ACCOUNTS")
     if raw_accounts is None and "ACCESS_USERS" in values:
         # The shared per-app access list: e-mail + role, all modules.
@@ -234,14 +240,30 @@ def sync_from_vault(app, vault, accounts_path):
 
 
 def setup_auth(app, data_dir, accounts_path):
+    vault_managed = True
     try:
         vault = Vault.from_env()
+        vault_managed = vault is not None
     except VaultError as error:
         app.logger.warning("Keyvault niet geconfigureerd: %s", error)
         vault = None
     app.extensions["controldeck_vault"] = vault
     if vault is not None:
         sync_from_vault(app, vault, accounts_path)
+    max_age = ACCOUNT_CACHE_MAX_AGE if vault_managed else None
+    next_refresh = time.monotonic() + ACCOUNT_REFRESH_INTERVAL
+    account_lock = Lock()
+
+    def refresh_accounts():
+        nonlocal next_refresh
+        if vault is None or time.monotonic() < next_refresh or not account_lock.acquire(blocking=False):
+            return
+        try:
+            if time.monotonic() >= next_refresh:
+                sync_from_vault(app, vault, accounts_path, load_settings=False)
+                next_refresh = time.monotonic() + ACCOUNT_REFRESH_INTERVAL
+        finally:
+            account_lock.release()
     login_type = os.environ.get("CONTROLDECK_LOGIN_TYPE", "both").strip().lower()
     if login_type not in LOGIN_TYPES:
         app.logger.warning("Onbekend CONTROLDECK_LOGIN_TYPE; 'both' wordt gebruikt")
@@ -275,8 +297,9 @@ def setup_auth(app, data_dir, accounts_path):
     app.extensions["controldeck_access"] = access
 
     def account_for(email):
+        refresh_accounts()
         try:
-            return next((a for a in load_accounts(accounts_path) if a["email"] == email and a["enabled"] and a["ssoType"] == "google"), None)
+            return next((a for a in load_accounts(accounts_path, max_age) if a["email"] == email and a["enabled"] and a["ssoType"] == "google"), None)
         except ConfigurationError:
             return None
 
@@ -298,10 +321,7 @@ def setup_auth(app, data_dir, accounts_path):
                     session.permanent = True
         identity = session.get("identity")
         if isinstance(identity, dict) and isinstance(identity.get("email"), str):
-            try:
-                g.account = next((a for a in load_accounts(accounts_path) if a["email"] == identity["email"] and a["enabled"] and a["ssoType"] == "google"), None)
-            except ConfigurationError:
-                g.account = None
+            g.account = account_for(identity["email"])
             if g.account is None:
                 session.clear()
         # Only this registered POST endpoint performs its own source-scoped bearer authentication.
@@ -344,7 +364,7 @@ def setup_auth(app, data_dir, accounts_path):
             token = google.authorize_access_token()
             claims = token.get("userinfo", {})
             require(claims.get("email_verified") is True and isinstance(claims.get("email"), str), "Verified email required")
-            account = next((a for a in load_accounts(accounts_path) if a["email"] == claims["email"].casefold() and a["enabled"] and a["ssoType"] == "google"), None)
+            account = account_for(claims["email"].casefold())
             require(account is not None, "Account not permitted")
             identity = establish_identity(db_path, claims)
             session.clear()
@@ -358,8 +378,6 @@ def setup_auth(app, data_dir, accounts_path):
             session.clear()
             return redirect("/?login=denied")
 
-    account_lock = Lock()
-
     @app.route("/api/accounts", methods=["GET", "POST"])
     @app.route("/api/accounts/<path:email>", methods=["PUT"])
     def accounts(email=None):
@@ -367,9 +385,10 @@ def setup_auth(app, data_dir, accounts_path):
             return jsonify(error="Beheerrechten vereist."), 403
         try:
             with account_lock:
-                if vault is not None and request.method == "GET":
-                    sync_from_vault(app, vault, accounts_path)
-                values = load_accounts(accounts_path)
+                values = load_accounts(accounts_path, max_age)
+                if not any(a["email"] == g.account["email"] and a["enabled"] and a["ssoType"] == "google"
+                           and a["role"] == "admin" for a in values):
+                    return jsonify(error="Beheerrechten vereist."), 403
                 if request.method == "GET":
                     return jsonify(values)
                 payload = request.get_json(silent=True)
@@ -384,7 +403,9 @@ def setup_auth(app, data_dir, accounts_path):
                         return jsonify(error="Gebruiker niet gevonden."), 404
                     values[index] = account
                 require(any(a["role"] == "admin" and a["enabled"] and a["ssoType"] == "google" for a in values), "At least one enabled Google administrator must remain")
-                if vault is not None:
+                if vault_managed:
+                    if vault is None:
+                        raise VaultError("Keyvault niet beschikbaar")
                     # The vault is leading: store there first, then update the local copy.
                     vault.write("CONTROLDECK_ACCOUNTS", json.dumps(validate_accounts(values), ensure_ascii=False))
                 write_accounts(accounts_path, values)
